@@ -58,6 +58,8 @@ export interface DailyReport {
   remarks: string;
   issues?: string;
   createdAt: number;
+  /** この版の保存日時（ISO形式）。保存ボタンを押したときに1回だけ決め、再送でも同じ値を使う（GAS側の重複判定に使用） */
+  savedAt?: string;
 }
 
 export interface DeptConfig {

@@ -5,6 +5,7 @@ import { Department, DailyReport, DailyReportItem, ModelTimeEntry } from '../typ
 import { DEPARTMENT_CONFIGS, FORM_DEPARTMENTS_LIST, STAFF_GROUPS } from '../constants';
 import { Save, Plus, CheckCircle2, Clock, Loader2, MessageSquare, AlertCircle } from 'lucide-react';
 import { saveReport } from '../services/reportService';
+import { blankInputs, describeSaveResults, todayLocal, DEFAULT_BREAK_MINUTES, DEFAULT_OTHER_SUB_ITEMS } from './reportFormAfterSave';
 
 interface ReportFormProps {
   onSuccess: () => void;
@@ -15,11 +16,7 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
   const navigate = useNavigate();
   const editData = location.state?.editReport as DailyReport | undefined;
 
-  const getTodayLocal = () => {
-    const d = new Date();
-    const offset = d.getTimezoneOffset() * 60000;
-    return new Date(d.getTime() - offset).toISOString().split('T')[0];
-  };
+  const getTodayLocal = () => todayLocal();
 
   const [selectedDept, setSelectedDept] = useState<Department>(Department.OSAKA_MODEL);
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
@@ -27,7 +24,7 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
   const [staffName, setStaffName] = useState('');
   const [workStartTime, setWorkStartTime] = useState('');
   const [workEndTime, setWorkEndTime] = useState('');
-  const [breakTime, setBreakTime] = useState(60);
+  const [breakTime, setBreakTime] = useState(DEFAULT_BREAK_MINUTES);
   const [remarks, setRemarks] = useState('');
   const [issues, setIssues] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -42,7 +39,27 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
   }>>({});
   
   // 「その他」のカテゴリー選択状態（最大3つ）
-  const [otherSubItems, setOtherSubItems] = useState<string[]>(['トリミング', 'リリーフ', '上下接着']);
+  const [otherSubItems, setOtherSubItems] = useState<string[]>([...DEFAULT_OTHER_SUB_ITEMS]);
+
+  /**
+   * 保存後：ページを再読み込みせずに入力欄だけを初期化する（オフラインでも画面が消えない）。
+   * 日付は今日に戻し、部署・担当者はそのまま残す。端末に保存した日報・未送信の一覧には触れない。
+   */
+  const resetAfterSave = () => {
+    const b = blankInputs(getTodayLocal());
+    setDate(b.date);
+    setWorkStartTime(b.workStartTime);
+    setWorkEndTime(b.workEndTime);
+    setBreakTime(b.breakTime);
+    setRemarks(b.remarks);
+    setIssues(b.issues);
+    setItemCounts(b.itemCounts);
+    setItemTimes(b.itemTimes);
+    setDentureDetails(b.dentureDetails);
+    setOtherSubItems(b.otherSubItems);
+    setActiveSectionIndex(b.activeSectionIndex);
+    setIsSaving(false);
+  };
 
   const otherCategories = [
     'トリミング', 'CAD', 'パターン', 'バリオ', 'ケンマ・仕上げ', 
@@ -147,7 +164,7 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
       setItemCounts({});
       setItemTimes({});
       setDentureDetails({});
-      setOtherSubItems(['トリミング', 'リリーフ', '上下接着']);
+      setOtherSubItems([...DEFAULT_OTHER_SUB_ITEMS]);
     }
   }, [selectedDept, editData]);
 
@@ -229,10 +246,11 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
         }
 
         const results = await Promise.all(reportsToSave.map(r => saveReport(r)));
-        if (results.every(r => r)) {
-          alert(`✅ 日報が保存されました（${reportsToSave.map(r => r.department).join('・')}）`);
-          onSuccess();
-          window.location.reload();
+        const outcome = describeSaveResults(results, `✅ 日報が保存されました（${reportsToSave.map(r => r.department).join('・')}）`);
+        if (outcome.ok) {
+          alert(outcome.message);
+          resetAfterSave(); // 再読み込みはしない（部署・担当者は残す）
+          onSuccess();      // 送信状態の表示・一覧を更新（未送信があれば送り直す）
         } else {
           alert('⚠️ 一部の保存に失敗しました');
           setIsSaving(false);
@@ -306,12 +324,12 @@ const ReportForm: React.FC<ReportFormProps> = ({ onSuccess }) => {
         createdAt: Date.now(),
       };
 
-      const success = await saveReport(newReport);
-      if (success) {
-        alert(editData ? '✅ 日報を更新しました' : '✅ 日報が保存されました');
-        if (editData) navigate('/', { state: {} });
-        onSuccess();
-        if(!editData) window.location.reload();
+      const outcome = describeSaveResults([await saveReport(newReport)], editData ? '✅ 日報を更新しました' : '✅ 日報が保存されました');
+      if (outcome.ok) {
+        alert(outcome.message);
+        if (editData) navigate('/', { state: {} }); // 編集を終えて新規入力の画面に戻る（従来どおり）
+        resetAfterSave(); // 再読み込みはしない（部署・担当者は残す）
+        onSuccess();      // 送信状態の表示・一覧を更新（未送信があれば送り直す）
       } else {
         alert('⚠️ 保存に失敗しました');
         setIsSaving(false);

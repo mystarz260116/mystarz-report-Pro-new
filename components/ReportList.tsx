@@ -56,11 +56,14 @@ const ReportList: React.FC<ReportListProps> = ({ reports }) => {
     if (!window.confirm("この日報データを削除しますか？\n（Googleスプレッドシートからも削除されます）")) return;
     setDeletingId(id);
     try {
-      const success = await deleteReport(id);
-      if (success) {
+      // スプレッドシートから消せたときだけ画面からも消す（失敗時は日報を残したまま）
+      const result = await deleteReport(id);
+      if (result === 'deleted') {
         window.location.reload();
+      } else if (result === 'auth') {
+        alert("パスワードの再入力が必要です。入力後に、もう一度削除してください。（日報は削除されていません）");
       } else {
-        alert("削除に失敗しました。ネットワークの状態を確認してください。");
+        alert("削除に失敗しました。ネットワークの状態を確認してください。（日報は削除されていません）");
       }
     } finally {
       setDeletingId(null);

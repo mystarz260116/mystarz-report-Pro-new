@@ -1,41 +1,44 @@
 
 import React, { useEffect, useState } from 'react';
-import { HashRouter as Router, Routes, Route, Link, useLocation, Navigate } from 'react-router-dom';
+import { HashRouter as Router, Routes, Route, Link, useLocation, useNavigate, Navigate } from 'react-router-dom';
 import { LayoutDashboard, PenTool, History, Menu, X, BarChart3, Cloud, AlertTriangle, RefreshCw, ShieldCheck, Lock, ArrowRight, Delete } from 'lucide-react';
 import ReportForm from './components/ReportForm';
 import Dashboard from './components/Dashboard';
 import ReportList from './components/ReportList';
 import Statistics from './components/Statistics';
 import Settings from './components/Settings';
-import { getReports, loadReportsFromGoogleSheets } from './services/reportService';
+import { getReports, loadReportsFromGoogleSheets, hasValidToken, login, logout, flushPendingReports, getPendingCount, getSendProblems, discardLocalReport, AUTH_REQUIRED_EVENT } from './services/reportService';
 import { DailyReport } from './types';
 
 // パスワード認証コンポーネント
 const AuthScreen = ({ onAuthenticated }: { onAuthenticated: () => void }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState(false);
-  const correctPin = '7551';
+  const [errorMessage, setErrorMessage] = useState('');
+  const [checking, setChecking] = useState(false);
 
+  // PINの照合はGASで行う（画面側はPINを持たない）
   const handleInput = (num: string) => {
-    if (pin.length < 4) {
-      const newPin = pin + num;
-      setPin(newPin);
-      setError(false);
-      if (newPin === correctPin) {
-        setTimeout(() => {
-          localStorage.setItem('mystarz_auth', 'true');
+    if (checking || pin.length >= 4) return;
+    const newPin = pin + num;
+    setPin(newPin);
+    setError(false);
+    if (newPin.length === 4) {
+      setChecking(true);
+      login(newPin).then((result) => {
+        if (result.ok) {
           onAuthenticated();
-        }, 300);
-      } else if (newPin.length === 4) {
-        setTimeout(() => {
-          setError(true);
-          setPin('');
-        }, 300);
-      }
+          return;
+        }
+        setErrorMessage(result.message);
+        setError(true);
+        setPin('');
+        setChecking(false);
+      });
     }
   };
 
-  const handleDelete = () => setPin(pin.slice(0, -1));
+  const handleDelete = () => { if (!checking) setPin(pin.slice(0, -1)); };
 
   return (
     <div className="min-h-screen bg-slate-900 flex items-center justify-center p-6 font-sans">
@@ -74,7 +77,8 @@ const AuthScreen = ({ onAuthenticated }: { onAuthenticated: () => void }) => {
           </button>
         </div>
 
-        {error && <p className="text-rose-500 font-black text-xs mt-8 animate-bounce">パスワードが正しくありません</p>}
+        {checking && <p className="text-slate-400 font-black text-xs mt-8">確認中…</p>}
+        {error && <p className="text-rose-500 font-black text-xs mt-8 animate-bounce">{errorMessage}</p>}
       </div>
       <style>{`
         @keyframes shake {
@@ -128,21 +132,40 @@ const NavLink = ({ to, icon: Icon, label, color, onClick, sublabel }: any) => {
 };
 
 const AppContent = () => {
-  const [isAuthenticated, setIsAuthenticated] = useState(localStorage.getItem('mystarz_auth') === 'true');
+  const [isAuthenticated, setIsAuthenticated] = useState(hasValidToken());
+  const [pendingCount, setPendingCount] = useState(getPendingCount());
+  const [problems, setProblems] = useState(getSendProblems());
+  const navigate = useNavigate();
+  const refreshSendStatus = () => { setPendingCount(getPendingCount()); setProblems(getSendProblems()); };
+
+  // 通行証が無効・期限切れになったら、PIN画面に戻す（日報データは端末に残る）
+  useEffect(() => {
+    const onAuthRequired = () => setIsAuthenticated(false);
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, []);
   const [isSidebarOpen, setSidebarOpen] = useState(false);
   const [reports, setReports] = useState<DailyReport[]>([]);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [hasError, setHasError] = useState(false);
 
+  // 通信が回復したら、未送信の日報を自動で送り直して最新の状態を読み込む
+  useEffect(() => {
+    const onOnline = () => setRefreshTrigger(t => t + 1);
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
   useEffect(() => {
     if (!isAuthenticated) return;
     const loadData = async () => {
       setIsLoading(true);
       try {
-        await loadReportsFromGoogleSheets();
-        const data = getReports();
-        setReports(data);
+        await flushPendingReports(); // 未送信の日報を先に送り直す（同時に呼ばれても送信は1回）
+        await loadReportsFromGoogleSheets(); // 失敗しても端末内のデータで表示を続ける
+        setReports(getReports());
+        refreshSendStatus();
       } catch (error) {
         console.error('Data loading error:', error);
         setHasError(true);
@@ -160,9 +183,19 @@ const AppContent = () => {
   const handleSyncWithSheets = async () => {
     setIsLoading(true);
     try {
-      await loadReportsFromGoogleSheets();
+      const flushed = await flushPendingReports();
+      const result = await loadReportsFromGoogleSheets();
       setReports(getReports());
-      alert('✅ 最新データを取得しました！');
+      refreshSendStatus();
+      if (result === 'ok') {
+        const notes = [
+          flushed.remaining > 0 ? `⚠️ 未送信の日報が ${flushed.remaining} 件あります（あとで自動で再送します）` : '',
+          flushed.problems > 0 ? `⚠️ 送信できない日報が ${flushed.problems} 件あります（画面上部の赤い表示を確認してください）` : '',
+        ].filter(Boolean);
+        alert(notes.length ? `✅ 最新データを取得しました。\n${notes.join('\n')}` : '✅ 最新データを取得しました！');
+      } else if (result === 'failed') {
+        alert('❌ データの取得に失敗しました。');
+      } // 'auth' のときはPIN画面に切り替わる
     } catch (error) {
       console.error('Sync error:', error);
       alert('❌ データの取得に失敗しました。');
@@ -234,7 +267,7 @@ const AppContent = () => {
                 <button onClick={handleSyncWithSheets} disabled={isLoading} className="w-full flex items-center justify-center gap-3 py-5 bg-white border-2 border-emerald-500 text-emerald-600 hover:bg-emerald-50 rounded-[1.5rem] text-lg font-black transition-all shadow-sm active:scale-95">
                   {isLoading ? <RefreshCw className="w-6 h-6 animate-spin" /> : <Cloud className="w-6 h-6" />} 最新同期
                 </button>
-                <button onClick={() => { localStorage.removeItem('mystarz_auth'); window.location.reload(); }} className="w-full flex items-center justify-center gap-2 py-3 text-slate-400 hover:text-slate-600 text-xs font-bold transition-colors">
+                <button onClick={() => { logout(); window.location.reload(); }} className="w-full flex items-center justify-center gap-2 py-3 text-slate-400 hover:text-slate-600 text-xs font-bold transition-colors">
                   <Lock className="w-3 h-3" /> ログアウトして画面をロック
                 </button>
             </div>
@@ -252,6 +285,46 @@ const AppContent = () => {
         </header>
 
         <div className="flex-1 overflow-auto bg-white">
+          {pendingCount > 0 && (
+            <div className="bg-amber-50 border-b border-amber-200 text-amber-800 text-sm font-bold px-6 py-3 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              未送信の日報が {pendingCount} 件あります。この端末に保存されており、通信が回復すると自動で送信します（「最新同期」でも送信できます）。
+            </div>
+          )}
+          {problems.length > 0 && (
+            <div className="bg-rose-50 border-b border-rose-200 text-rose-800 text-sm font-bold px-6 py-3 space-y-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                送信できない日報が {problems.length} 件あります。内容はこの端末に残っています（自動では送信しません）。
+              </div>
+              {problems.map(({ report, code }) => (
+                <div key={report.id} className="flex flex-wrap items-center gap-2 pl-6">
+                  <span>{report.date} {report.department} {report.staffName}：</span>
+                  <span className="font-normal">
+                    {code === 'CONFLICT' && 'スプレッドシートに同じ日報の別の内容があります。開いて内容を確認し、保存し直してください。'}
+                    {code === 'DELETED' && 'この日報はほかの端末で削除されています。必要なら内容を控えてから、この端末からも消してください。'}
+                    {code === 'REJECTED' && '送信できない内容が含まれています。開いて内容を確認し、保存し直してください（解決しない場合は管理者へ）。'}
+                  </span>
+                  {code === 'DELETED' ? (
+                    <button
+                      onClick={() => {
+                        if (!window.confirm('この日報をこの端末から消しますか？\n（スプレッドシートではすでに削除されています。元に戻せません）')) return;
+                        discardLocalReport(report.id);
+                        setReports(getReports());
+                        refreshSendStatus();
+                      }}
+                      className="px-3 py-1 rounded-lg bg-white border border-rose-300 hover:bg-rose-100"
+                    >この端末から消す</button>
+                  ) : (
+                    <button
+                      onClick={() => navigate('/', { state: { editReport: report } })}
+                      className="px-3 py-1 rounded-lg bg-white border border-rose-300 hover:bg-rose-100"
+                    >開いて保存し直す</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="max-w-[1600px] mx-auto p-6 lg:p-10 pb-24">
             <Routes>
                 <Route path="/" element={<ReportForm onSuccess={() => setRefreshTrigger(t => t + 1)} />} />
