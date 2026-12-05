@@ -35,7 +35,15 @@ export const standardizeDate = (d: any): string => {
 const normalizeStaffName = (name: string): string =>
   name.replace(/\(/g, '（').replace(/\)/g, '）');
 
-export const getReports = (): DailyReport[] => {
+// 端末に保存しきれなかったときだけ使う「画面表示用の控え」（メモリ上のみ・再読み込みで消える）
+// iPhoneのSafariは端末の保存容量が小さく、読み込んだデータを保存できないことがある。
+// その場合も取得したデータは画面に表示し、端末の保存内容（未送信の日報を含む）は前のまま残す。
+let displayCache: DailyReport[] | null = null;
+
+export const getReports = (): DailyReport[] => (displayCache ? displayCache.slice() : readStoredReports());
+
+/** 端末に保存されている日報（画面表示用の控えではなく、端末の保存内容そのもの） */
+const readStoredReports = (): DailyReport[] => {
   try {
     const data = localStorage.getItem(STORAGE_KEY);
     if (!data) return [];
@@ -183,9 +191,15 @@ const nextSavedAt = (...prev: (string | undefined)[]): string => {
   return new Date(t).toISOString();
 };
 
+/** 端末内の日報を書き換える。端末への保存に失敗したら例外のまま返す（握りつぶさない）。成功したら表示用の控えにも同じ変更を反映 */
+const updateLocalReports = (change: (list: DailyReport[]) => DailyReport[]) => {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(change(readStoredReports())));
+  if (displayCache) displayCache = change(displayCache);
+};
+
 /** 端末内の日報を1件だけ書き換える（他の日報はそのまま） */
 const putLocalReport = (report: DailyReport) => {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify([report, ...getReports().filter(r => r.id !== report.id)]));
+  updateLocalReports(list => [report, ...list.filter(r => r.id !== report.id)]);
 };
 
 // 送信は1件ずつ順番に行う（同じ端末から同じ日報が同時に送られないようにする）
@@ -340,7 +354,7 @@ export const deleteReport = async (id: string): Promise<DeleteResult> => {
     return error instanceof AuthRequiredError ? 'auth' : 'failed';
   }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(getReports().filter(r => r.id !== id)));
+    updateLocalReports(list => list.filter(r => r.id !== id));
   } catch { /* 端末側は次回の読み込みで整合する */ }
   removePending(id);
   clearProblem(id);
@@ -349,7 +363,7 @@ export const deleteReport = async (id: string): Promise<DeleteResult> => {
 
 /** ほかの端末で削除済みだった日報を、この端末からも消す（利用者が内容を確認したあとに実行） */
 export const discardLocalReport = (id: string) => {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(getReports().filter(r => r.id !== id)));
+  updateLocalReports(list => list.filter(r => r.id !== id));
   removePending(id);
   clearProblem(id);
 };
@@ -436,7 +450,14 @@ export const loadReportsFromGoogleSheets = async (): Promise<LoadResult> => {
       cutoff.setDate(1);
       const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, '0')}-01`;
       const recent = sorted.filter(r => r.date >= cutoffStr || pending.has(r.id)); // 未送信分は期間外でも残す
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(recent));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(recent));
+        displayCache = null;
+      } catch (e) {
+        // 端末の保存容量不足など：取得したデータは画面に表示する（端末の保存内容は前のまま）
+        console.warn('端末への保存に失敗したため、取得データを画面表示のみに使います:', e);
+        displayCache = recent;
+      }
       return 'ok';
     }
     return 'failed';
@@ -486,6 +507,7 @@ export const mergeDataJSON = async (data: any): Promise<boolean> => {
     const merged = [...existing, ...newReports];
     
     localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+    displayCache = null;
     return true;
   } catch (error) {
     console.error('Merge error:', error);
@@ -498,6 +520,7 @@ export const importDataJSON = (data: any): boolean => {
   try {
     if (!Array.isArray(data)) return false;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    displayCache = null;
     return true;
   } catch (error) {
     console.error('Import error:', error);
